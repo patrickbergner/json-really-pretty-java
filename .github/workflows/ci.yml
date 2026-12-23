@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Java ${{ matrix.java }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # The oldest Java that the library supports, the one that releases are
+        # built with, and whatever is current
+        java: ['17', '25', latest]
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Java
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java }}
+          cache: maven
+
+      # Any warning is an error. The tests run with Jackson and without it.
+      - name: Build and test
+        run: sh mvnw -B -ntp verify
+
+      # pom.xml has the oldest Jackson 3 that works
+      - name: Test with the latest Jackson 3
+        run: sh mvnw -B -ntp verify '-Djackson.version=[3.0,4)'

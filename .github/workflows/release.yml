@@ -1,0 +1,160 @@
+name: Release
+
+# Pushing a v* tag publishes; running this by hand from a branch is a full
+# rehearsal – every check plus the bundle for Maven Central – that publishes
+# nothing.
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build and test
+    runs-on: ubuntu-latest
+
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Java
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 25
+          cache: maven
+
+      - name: Resolve version
+        id: version
+        run: |
+          set -euo pipefail
+          # The only <version> that is indented by one level is the project's
+          version="$(sed -n 's|^    <version>\(.*\)</version>$|\1|p' pom.xml)"
+          if ! printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "error: pom.xml holds version '$version', expected X.Y.Z" >&2
+            exit 1
+          fi
+          # The tag names the GitHub release and pom.xml the version on Maven
+          # Central, so a tag that disagreed would publish one release under two
+          # numbers. Fail before anything is built.
+          if [ "${GITHUB_REF}" != "${GITHUB_REF#refs/tags/}" ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "error: tag $GITHUB_REF_NAME does not match pom.xml (expected v$version)" >&2
+            exit 1
+          fi
+          # Everybody copies the dependency from there
+          if ! grep -qF "<version>$version</version>" README.md || ! grep -qF "io.emontis:json-really-pretty:$version" README.md; then
+            echo "error: README.md does not tell to use version $version" >&2
+            exit 1
+          fi
+          # Catches a forgotten version bump before anything is published
+          if curl -fsSIL -o /dev/null "https://repo1.maven.org/maven2/io/emontis/json-really-pretty/$version/json-really-pretty-$version.pom" 2>/dev/null; then
+            echo "error: version $version was published before; Maven Central will not accept that number again" >&2
+            exit 1
+          fi
+          echo "version=$version" >>"$GITHUB_OUTPUT"
+          echo "Version: $version"
+
+      # The release re-proves everything rather than trusting that CI passed on
+      # the same commit. The bundle only lacks the signatures, as the key is out
+      # of reach here.
+      - name: Build, test and bundle
+        run: sh mvnw -B -ntp -Prelease deploy -Dgpg.skip -DskipUpload
+
+      - name: Check the bundle
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          unzip -Z1 target/central-publishing/central-bundle.zip | sort >contents.txt
+          for suffix in .pom .jar -sources.jar -javadoc.jar; do
+            file="io/emontis/json-really-pretty/$VERSION/json-really-pretty-$VERSION$suffix"
+            for f in "$file" "$file.md5" "$file.sha1"; do
+              if ! grep -qxF "$f" contents.txt; then
+                echo "error: the bundle lacks $f" >&2
+                exit 1
+              fi
+            done
+          done
+          cat contents.txt
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: json-really-pretty-${{ steps.version.outputs.version }}
+          path: target/*.jar
+          if-no-files-found: error
+          compression-level: 0 # the payload is already-compressed archives
+
+  # Gated on the tag, so a workflow_dispatch run stops after the build job.
+  publish:
+    name: Publish
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+
+    # The environment holds the secrets and admits v* tags only, so no other ref
+    # can publish even if the condition above were ever wrong.
+    environment:
+      name: maven-central
+      url: https://central.sonatype.com/artifact/io.emontis/json-really-pretty/${{ needs.build.outputs.version }}
+
+    permissions:
+      contents: write # gh release create
+
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.build.outputs.version }}
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      # Writes a settings.xml that takes the login from these two variables
+      - name: Set up Java
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 25
+          cache: maven
+          server-id: central
+          server-username-env-var: CENTRAL_USERNAME
+          server-password-env-var: CENTRAL_PASSWORD
+
+      # A draft first: nobody sees the release before the version is there. A
+      # re-run reuses the draft.
+      - name: Draft GitHub release
+        run: |
+          set -euo pipefail
+          if ! gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release create "$GITHUB_REF_NAME" --draft --verify-tag \
+              --title "JSON Really Pretty for Java $VERSION" \
+              --notes "On Maven Central as \`io.emontis:json-really-pretty:$VERSION\`." \
+              --generate-notes
+          fi
+
+      # The one step that cannot be undone – a version on Maven Central can
+      # neither be replaced nor removed. It ends when the version is available,
+      # which may take a while. A re-run skips it if it already landed.
+      - name: Publish to Maven Central
+        env:
+          CENTRAL_USERNAME: ${{ secrets.CENTRAL_USERNAME }}
+          CENTRAL_PASSWORD: ${{ secrets.CENTRAL_PASSWORD }}
+          MAVEN_GPG_KEY: ${{ secrets.MAVEN_GPG_KEY }}
+          MAVEN_GPG_PASSPHRASE: ${{ secrets.MAVEN_GPG_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          if curl -fsSIL -o /dev/null "https://repo1.maven.org/maven2/io/emontis/json-really-pretty/$VERSION/json-really-pretty-$VERSION.pom" 2>/dev/null; then
+            echo "$VERSION is on Maven Central already, skipping"
+          else
+            sh mvnw -B -ntp -Prelease deploy -DskipTests -DautoPublish -DwaitUntil=published -DwaitMaxTime=3600
+          fi
+
+      - name: Publish GitHub release
+        run: gh release edit "$GITHUB_REF_NAME" --draft=false
